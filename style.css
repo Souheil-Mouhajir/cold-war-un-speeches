@@ -1,0 +1,7 @@
+@font-face { font-family: "Fira Sans"; src: url("fonts__FiraSans-Regular.ttf"); font-weight: 400; }
+@font-face { font-family: "Fira Sans"; src: url("fonts__FiraSans-SemiBold.ttf"); font-weight: 600; }
+@font-face { font-family: "Fira Sans"; src: url("fonts__FiraSans-Bold.ttf"); font-weight: 700; }
+@font-face { font-family: "Fira Sans"; src: url("fonts__FiraSans-Italic.ttf"); font-style: italic; }
+body { font-family: "Fira Sans", Arial, sans-serif; }
+h1, h2, h3 { color: midnightblue; }
+.callout.callout-style-default { border-left-width: 6px; }

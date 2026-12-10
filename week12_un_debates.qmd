@@ -1,0 +1,224 @@
+---
+title: "Can a model hear the end of the Cold War?"
+subtitle: "Classifying UN General Debate speeches, 1970 to 2015, and reading what the classifier learned"
+author: "Souheil Mouhajir"
+date: 2026-12-10
+date-format: "D MMMM YYYY"
+format:
+  html:
+    embed-resources: true
+    from: markdown-smart
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    css: style.css
+    mainfont: "Fira Sans, Arial, sans-serif"
+    fig-align: left
+jupyter: python3
+---
+
+## The question
+
+Every September, heads of state and foreign ministers address the UN General Assembly in the General Debate. The collapse of the Soviet Union in 1991 changed what those speeches were about. This notebook asks whether a simple text classifier can tell a passage delivered during the Cold War (1970 to 1990) from one delivered after it (1991 to 2015), and, more usefully, which words it relies on to do so.
+
+::: {.callout-note title="Reflection, part 1: why look inside the model"}
+An accuracy score says how often a model is right. It does not say why. In a corpus of diplomatic speeches the "why" is the finding itself, so every chart below is chosen to open the model up, not only to grade it.
+:::
+
+## Data
+
+The **UN General Debate Corpus** was assembled by Baturo, Dasandi and Mikhaylov (2017) from the official records of the Assembly. This notebook uses the chunked version published on Hugging Face as `kalebr/un-general-debate-corpus-chunked` (CC0 licence, accessed 10 December 2026): 55,345 passages of roughly 400 to 3,400 characters from 4,632 speeches by 199 delegations, with the year, session and country of each speech. The embedding columns of the original file were dropped to keep the copy in `data/` small.
+
+```{python}
+#| label: setup
+import re
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.metrics import confusion_matrix, roc_curve, roc_auc_score, accuracy_score, ConfusionMatrixDisplay
+from wordcloud import WordCloud
+for f in ["fonts/FiraSans-Regular.ttf", "fonts/FiraSans-SemiBold.ttf", "fonts/FiraSans-Bold.ttf"]:
+    font_manager.fontManager.addfont(f)
+plt.rcParams["font.family"] = "Fira Sans"
+plt.rcParams["figure.dpi"] = 110
+SEED = 2026
+corpus = pd.read_parquet("data/ungdc_chunks.parquet")
+print(corpus.shape)
+print("years", corpus["year"].min(), "to", corpus["year"].max(), "| speeches", corpus["speech_id"].nunique(), "| delegations", corpus["country"].nunique())
+```
+
+The passages are not spread evenly over time: 48,517 come from 1970 to 1990 and 6,828 from 1991 to 2015. To stop the model from winning by always guessing "Cold War", the next cell keeps every post Cold War passage and draws the same number of Cold War passages at random.
+
+```{python}
+#| label: sample
+corpus["after_cold_war"] = (corpus["year"] > 1990).astype(int)
+after = corpus[corpus["after_cold_war"] == 1]
+during = corpus[corpus["after_cold_war"] == 0].sample(len(after), random_state=SEED)
+data = pd.concat([during, after]).reset_index(drop=True)
+print(data["after_cold_war"].value_counts())
+```
+
+### Cleaning transcription habits
+
+A first run of the model (not shown) ranked *operation*, *organisation*, *thirty* and *pv* among its strongest clues. None of these is political. Older records hyphenate "co-operation", British and American spellings of "organization" alternate by period, speakers name the session by its ordinal number, and *pv* is a fragment of document codes. The cleaning step below removes these habits so that the model has to read what delegations said, not how the secretariat typed it.
+
+```{python}
+#| label: clean
+ordinals = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth", "twentieth", "twenty", "thirtieth", "thirty", "fortieth", "forty", "fiftieth", "fifty", "sixtieth", "sixty", "seventieth", "seventy"]
+ordinal_pattern = r"\b(" + "|".join(ordinals) + r")\b"
+def clean(text):
+    text = text.lower()
+    text = text.replace("co-operat", "cooperat")
+    text = text.replace("co-ordinat", "coordinat")
+    text = re.sub(r"organis", "organiz", text)
+    text = re.sub(r"\bpv\b", " ", text)
+    text = re.sub(ordinal_pattern, " ", text)
+    return text
+data["clean_text"] = data["text"].map(clean)
+```
+
+### Splitting by speech
+
+One speech is cut into several passages. If passages of the same speech landed in both the training and the test set, the model could recognise a speech instead of an era. The split therefore keeps whole speeches together: 75 percent of speeches for training, 25 percent for testing.
+
+```{python}
+#| label: split
+splitter = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=SEED)
+train_index, test_index = next(splitter.split(data, data["after_cold_war"], data["speech_id"]))
+train = data.iloc[train_index]
+test = data.iloc[test_index]
+print("train passages", len(train), "from", train["speech_id"].nunique(), "speeches")
+print("test passages", len(test), "from", test["speech_id"].nunique(), "speeches")
+```
+
+## Model
+
+Each passage becomes a TF-IDF vector of single words and two word phrases that appear in at least five passages, with English stop words and numbers removed. A logistic regression then weighs each term. Positive weights push a passage toward "after the Cold War", negative weights toward "Cold War".
+
+```{python}
+#| label: model
+vectorizer = TfidfVectorizer(stop_words="english", token_pattern=r"(?u)\b[a-z][a-z]+\b", min_df=5, max_df=0.5, ngram_range=(1, 2), sublinear_tf=True)
+X_train = vectorizer.fit_transform(train["clean_text"])
+X_test = vectorizer.transform(test["clean_text"])
+model = LogisticRegression(max_iter=2000, C=4)
+model.fit(X_train, train["after_cold_war"])
+probability = model.predict_proba(X_test)[:, 1]
+prediction = (probability >= 0.5).astype(int)
+print("vocabulary", X_train.shape[1])
+print("accuracy", round(accuracy_score(test["after_cold_war"], prediction), 3))
+print("ROC AUC", round(roc_auc_score(test["after_cold_war"], probability), 3))
+```
+
+## Which words decide the era?
+
+```{python}
+#| label: fig-importance
+#| fig-cap: "**The fifteen strongest terms on each side of the logistic regression.** Bars show coefficients on TF-IDF features; red pushes a passage toward 1970 to 1990, blue toward 1991 to 2015."
+names = np.array(vectorizer.get_feature_names_out())
+weights = model.coef_[0]
+order = np.argsort(weights)
+top = np.concatenate([order[:15], order[-15:]])
+top_names = names[top]
+top_weights = weights[top]
+colors = np.where(top_weights < 0, "firebrick", "steelblue")
+fig, ax = plt.subplots(figsize=(8, 8.5))
+ax.barh(range(len(top)), top_weights, color=colors)
+ax.set_yticks(range(len(top)))
+ax.set_yticklabels(top_names)
+ax.axvline(0, color="black", linewidth=0.8)
+ax.set_xlabel("Logistic regression coefficient")
+ax.text(-0.2, 31, "Cold War, 1970 to 1990", color="firebrick", ha="right", fontweight="bold")
+ax.text(0.2, 31, "After, 1991 to 2015", color="steelblue", ha="left", fontweight="bold")
+ax.set_ylim(-1, 32)
+ax.spines[["top", "right"]].set_visible(False)
+ax.set_title("Détente and Namibia against democracy and climate change", loc="left", fontweight="bold")
+plt.tight_layout()
+plt.show()
+```
+
+The Cold War side reads like a map of that period's agenda: *detente*, *Kampuchea* (Cambodia under its 1976 to 1989 name), *Namibia* before its 1990 independence, the *Iran Iraq* war, a *new international economic order* and the vocabulary of *socialist* states and great *powers*. The other side names the problems that replaced them: *democracy*, *globalization*, *sustainable* development, *climate change*, the *millennium* goals, the former *Yugoslavia* and, at the very end of the series, *Ukraine*. Even *mankind* giving way to *humankind* is there.
+
+::: {.callout-note title="Reflection, part 2: the plot that caught a shortcut"}
+This chart did more than describe the model. Its first version exposed hyphens, spellings and document codes posing as historical signal. Removing them cost 1.6 points of AUC, and that is the honest price of a model that reads politics rather than typography.
+:::
+
+## How often is it right?
+
+```{python}
+#| label: fig-evaluation
+#| fig-cap: "**Left: confusion matrix on 3,513 test passages from 1,077 speeches the model never saw. Right: ROC curve.** The dashed line is a model that guesses at random."
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.6))
+matrix = confusion_matrix(test["after_cold_war"], prediction)
+display = ConfusionMatrixDisplay(matrix, display_labels=["Cold War", "After"])
+display.plot(ax=ax1, cmap="Blues", colorbar=False, values_format=",")
+ax1.set_xlabel("Predicted era")
+ax1.set_ylabel("Actual era")
+ax1.set_title("Errors are balanced across the two eras", loc="left", fontweight="bold")
+false_positive, true_positive, thresholds = roc_curve(test["after_cold_war"], probability)
+auc = roc_auc_score(test["after_cold_war"], probability)
+ax2.plot(false_positive, true_positive, color="steelblue", linewidth=2.5, label=f"logistic regression, AUC = {auc:.2f}")
+ax2.plot([0, 1], [0, 1], color="gray", linestyle="--", label="random guess, AUC = 0.50")
+ax2.set_xlabel("False positive rate")
+ax2.set_ylabel("True positive rate")
+ax2.legend(loc="lower right")
+ax2.spines[["top", "right"]].set_visible(False)
+ax2.set_title("Ranks eras well at every threshold", loc="left", fontweight="bold")
+plt.tight_layout()
+plt.show()
+```
+
+On passages from unseen speeches the model is right 86 percent of the time, with an AUC of 0.94. It mistakes 242 Cold War passages for later ones and 241 later passages for Cold War ones, so neither era is favoured.
+
+::: {.callout-note title="Reflection, part 3: errors have a shape"}
+The confusion matrix shows that the errors are symmetric, which a single accuracy figure hides. The ROC curve adds that the result does not hinge on the 0.5 cut-off. Read together, they say the model is reliable without saying it is right about every speech.
+:::
+
+## What did each era talk about?
+
+The word clouds below do not use the model. For each term, they compare its average TF-IDF weight in Cold War passages with its weight after 1990 and size each word by how much more one era used it. They are a check that runs independently of the classifier.
+
+```{python}
+#| label: fig-wordclouds
+#| fig-cap: "**Terms each era used more than the other.** Word size is the difference in mean TF-IDF weight between the two eras, training passages only."
+all_train = vectorizer.transform(train["clean_text"])
+mean_during = np.asarray(all_train[(train["after_cold_war"] == 0).values].mean(axis=0)).ravel()
+mean_after = np.asarray(all_train[(train["after_cold_war"] == 1).values].mean(axis=0)).ravel()
+gap = mean_after - mean_during
+during_words = {names[i]: -gap[i] for i in np.argsort(gap)[:80]}
+after_words = {names[i]: gap[i] for i in np.argsort(gap)[-80:]}
+cloud_during = WordCloud(width=700, height=420, background_color="white", color_func=lambda *args, **kwargs: "firebrick", font_path="fonts/FiraSans-SemiBold.ttf", random_state=SEED).generate_from_frequencies(during_words)
+cloud_after = WordCloud(width=700, height=420, background_color="white", color_func=lambda *args, **kwargs: "steelblue", font_path="fonts/FiraSans-SemiBold.ttf", random_state=SEED).generate_from_frequencies(after_words)
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.2))
+ax1.imshow(cloud_during, interpolation="bilinear")
+ax1.set_title("Cold War, 1970 to 1990", color="firebrick", fontweight="bold")
+ax1.axis("off")
+ax2.imshow(cloud_after, interpolation="bilinear")
+ax2.set_title("After the Cold War, 1991 to 2015", color="steelblue", fontweight="bold")
+ax2.axis("off")
+plt.tight_layout()
+plt.show()
+```
+
+The clouds agree with the coefficients on the big themes (*Namibia*, *powers* and *detente* against *sustainable*, *global* and *challenges*) and bring up terms the coefficient chart ranks lower: *apartheid*, *South Africa*, the *arms race* and the *non aligned* movement before 1991, *terrorism*, *human rights*, the *Security Council* and *migration* after it. Agreement between two methods that share no step beyond the TF-IDF matrix makes the reading of the coefficients more credible.
+
+::: {.callout-note title="Reflection, part 4: interpretability as an argument"}
+Visualization turns a model into evidence a reader can check. Coefficients name the clues, the confusion matrix and ROC curve bound how far to trust them, and the clouds test them against raw usage. Without these views, an 0.94 AUC would be a claim; with them, it becomes an argument.
+:::
+
+## Limits
+
+The labels are eras, not topics, so a passage about disarmament in 1995 counts as "after" even if its language is older. The chunked corpus samples years unevenly: 1991 and 2015 alone supply 58 percent of the passages after 1990, so the model partly learns those two sessions. The September 1991 debate also took place three months before the Soviet Union dissolved, so the cut-off year is itself a judgment call. Delegations that spoke more often weigh more. Logistic regression coefficients show association with a label, not cause.
+
+## References
+
+Baturo, A., Dasandi, N., & Mikhaylov, S. J. (2017). Understanding state preferences with text as data: Introducing the UN General Debate corpus. *Research & Politics, 4*(2), 1-9. https://doi.org/10.1177/2053168017712821
+
+kalebr. (n.d.). *UN general debate corpus, chunked* [Data set]. Hugging Face. Retrieved December 10, 2026, from https://huggingface.co/datasets/kalebr/un-general-debate-corpus-chunked
+
+Pedregosa, F., Varoquaux, G., Gramfort, A., Michel, V., Thirion, B., Grisel, O., Blondel, M., Prettenhofer, P., Weiss, R., Dubourg, V., Vanderplas, J., Passos, A., Cournapeau, D., Brucher, M., Perrot, M., & Duchesnay, E. (2011). Scikit-learn: Machine learning in Python. *Journal of Machine Learning Research, 12*, 2825-2830.
